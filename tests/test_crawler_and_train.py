@@ -1,3 +1,6 @@
+import threading
+import time
+
 from tftpp.crawler import crawl, seed_from_ladder
 from tftpp.riot_client import RiotAPIError
 from tftpp.storage import Store
@@ -59,3 +62,44 @@ def test_training_pipeline_beats_constant_baseline_on_synthetic_data():
     gbm, const = results["models"]["gbm"], results["models"]["constant"]
     assert gbm["lobby_spearman"] > const["lobby_spearman"] + 0.3
     assert gbm["n_matches"] == 100
+
+
+class SlowClient:
+    def __init__(self, n_players=4, matches_each=6, delay=0.03):
+        self.delay = delay
+        self.lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+        self.history = {
+            f"p{i}": [f"NA1_{i * matches_each + j}" for j in range(matches_each)]
+            for i in range(n_players)
+        }
+
+    def ladder(self, tier):
+        return [{"puuid": p} for p in self.history]
+
+    def match_ids(self, puuid, count=20, start_time=None):
+        return self.history[puuid][:count]
+
+    def match(self, match_id):
+        with self.lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        time.sleep(self.delay)
+        with self.lock:
+            self.active -= 1
+        return make_match(match_id, seed=int(match_id.split("_")[1]))
+
+
+def test_parallel_crawl_uses_workers_and_stops_exactly_at_limit(tmp_path):
+    client = SlowClient()
+    store = Store(tmp_path / "m.sqlite")
+    seed_from_ladder(client, store, ["challenger"])
+
+    crawl(client, store, max_matches=10, workers=4)
+    assert store.match_count() == 10
+    assert 2 <= client.max_active <= 4
+
+    crawl(client, store, max_matches=100, workers=4)
+    assert store.match_count() == 24
+    store.close()

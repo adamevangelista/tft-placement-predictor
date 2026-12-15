@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
 from .riot_client import RiotAPIError, RiotClient
 from .storage import Store
@@ -44,38 +45,77 @@ def crawl(
     snowball: bool = False,
     set_number: int | None = None,
     start_time: int | None = None,
+    workers: int = 8,
 ) -> int:
     """Download matches until ``max_matches`` are stored. Returns # new matches."""
     new = 0
-    while store.match_count() < max_matches:
-        batch = store.next_uncrawled(limit=50)
-        if not batch:
-            log.info("no players left to crawl")
-            break
-        for puuid in batch:
-            try:
-                ids = client.match_ids(puuid, count=matches_per_player, start_time=start_time)
-            except RiotAPIError as exc:
-                log.warning("skipping player: %s", exc)
-                store.mark_crawled(puuid, int(time.time()))
-                continue
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while store.match_count() < max_matches:
+            batch = store.next_uncrawled(limit=50)
+            if not batch:
+                log.info("no players left to crawl")
+                break
 
-            finished_player = True
-            for match_id in ids:
-                if store.match_count() >= max_matches:
-                    # Stop mid-player, but leave them uncrawled so a resumed
-                    # run picks up the matches we didn't get to.
-                    finished_player = False
-                    break
-                if store.has_match(match_id):
-                    continue
+            histories = dict(zip(batch, pool.map(
+                lambda puuid: _match_ids_or_none(client, puuid, matches_per_player, start_time),
+                batch,
+            )))
+            for puuid, ids in histories.items():
+                if ids is None:
+                    store.mark_crawled(puuid, int(time.time()))
+
+            pending = list(dict.fromkeys(
+                match_id
+                for ids in histories.values() if ids
+                for match_id in ids
+                if not store.has_match(match_id)
+            ))
+            new += _fetch_and_store(pool, client, store, pending, max_matches, workers,
+                                    snowball, set_number)
+
+            for puuid, ids in histories.items():
+                if ids is not None and all(store.has_match(m) for m in ids):
+                    store.mark_crawled(puuid, int(time.time()))
+            log.info("matches stored: %d / %d", store.match_count(), max_matches)
+    return new
+
+
+def _match_ids_or_none(client: RiotClient, puuid: str, count: int,
+                       start_time: int | None) -> list[str] | None:
+    try:
+        return client.match_ids(puuid, count=count, start_time=start_time)
+    except RiotAPIError as exc:
+        log.warning("skipping player: %s", exc)
+        return None
+
+
+def _fetch_and_store(pool: ThreadPoolExecutor, client: RiotClient, store: Store,
+                     match_ids: list[str], max_matches: int, workers: int,
+                     snowball: bool, set_number: int | None) -> int:
+    remaining = iter(match_ids)
+    in_flight: dict[Future, str] = {}
+    new = 0
+
+    def top_up() -> None:
+        while len(in_flight) < workers and store.match_count() + len(in_flight) < max_matches:
+            match_id = next(remaining, None)
+            if match_id is None:
+                return
+            in_flight[pool.submit(client.match, match_id)] = match_id
+
+    top_up()
+    try:
+        while in_flight:
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in done:
+                match_id = in_flight.pop(future)
                 try:
-                    match = client.match(match_id)
+                    match = future.result()
                 except RiotAPIError as exc:
-                    if exc.status == 404:
-                        store.skip_match(match_id, "404")
-                        continue
-                    raise
+                    if exc.status != 404:
+                        raise
+                    store.skip_match(match_id, "404")
+                    continue
 
                 reason = _reject_reason(match, set_number)
                 if reason:
@@ -85,12 +125,10 @@ def crawl(
                 new += 1
                 if snowball:
                     store.add_players(match["metadata"]["participants"], source="lobby")
-
-            if finished_player:
-                store.mark_crawled(puuid, int(time.time()))
-            log.info("matches stored: %d / %d", store.match_count(), max_matches)
-            if store.match_count() >= max_matches:
-                break
+            top_up()
+    finally:
+        for future in in_flight:
+            future.cancel()
     return new
 
 

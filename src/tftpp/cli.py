@@ -33,7 +33,7 @@ def cmd_crawl(args) -> int:
             seed_from_ladder(client, store, args.tiers)
         new = crawl(client, store, max_matches=args.max_matches,
                     matches_per_player=args.matches_per_player,
-                    snowball=args.snowball, set_number=args.set)
+                    snowball=args.snowball, set_number=args.set, workers=args.workers)
         print(f"downloaded {new} new matches; {store.match_count()} total in {args.db}")
     finally:
         store.close()
@@ -68,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--matches-per-player", type=int, default=20)
     c.add_argument("--snowball", action="store_true", help="also crawl players met in lobbies")
     c.add_argument("--set", type=int, help="only keep matches from this TFT set number")
+    c.add_argument("--workers", type=int, default=8, help="parallel request threads")
     c.set_defaults(func=cmd_crawl)
 
     t = sub.add_parser("train", help="train and evaluate against baselines")

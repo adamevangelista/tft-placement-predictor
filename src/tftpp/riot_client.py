@@ -14,6 +14,7 @@ repeatedly ignoring 429s can get a key blacklisted, so the client:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections import deque
 from typing import Callable
@@ -52,19 +53,31 @@ class RateLimiter:
         self.clock = clock
         self.sleep = sleep
         self.safety_margin = safety_margin
+        self._lock = threading.Lock()
+        self._paused_until = 0.0
+        self._windows: dict[tuple[int, float], deque[float]] = {}
         self.set_limits(limits or DEV_KEY_LIMITS)
 
     def set_limits(self, limits: list[tuple[int, float]]) -> None:
-        old = getattr(self, "_windows", {})
-        self._windows: dict[tuple[int, float], deque[float]] = {}
-        for limit in limits:
-            # Keep timestamps already recorded for a window with the same span.
-            history = next((h for (n, s), h in old.items() if s == limit[1]), deque())
-            self._windows[limit] = history
+        with self._lock:
+            old = self._windows
+            self._windows = {}
+            for limit in limits:
+                # Keep timestamps already recorded for a window with the same span.
+                history = next((h for (n, s), h in old.items() if s == limit[1]), deque())
+                self._windows[limit] = history
+
+    def pause(self, seconds: float) -> None:
+        with self._lock:
+            self._paused_until = max(self._paused_until, self.clock() + seconds)
 
     def wait_time(self) -> float:
+        with self._lock:
+            return self._wait_time_locked()
+
+    def _wait_time_locked(self) -> float:
         now = self.clock()
-        wait = 0.0
+        wait = max(0.0, self._paused_until - now)
         for (max_requests, span), stamps in self._windows.items():
             while stamps and now - stamps[0] >= span:
                 stamps.popleft()
@@ -73,12 +86,16 @@ class RateLimiter:
         return wait
 
     def acquire(self) -> None:
-        while (wait := self.wait_time()) > 0:
+        while True:
+            with self._lock:
+                wait = self._wait_time_locked()
+                if wait <= 0:
+                    now = self.clock()
+                    for stamps in self._windows.values():
+                        stamps.append(now)
+                    return
             log.debug("rate limiter sleeping %.2fs", wait)
             self.sleep(wait)
-        now = self.clock()
-        for stamps in self._windows.values():
-            stamps.append(now)
 
 
 def parse_rate_limit_header(value: str) -> list[tuple[int, float]]:
@@ -103,18 +120,35 @@ class RiotClient:
         max_retries: int = 5,
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = 10.0,
+        max_in_flight: int = 8,
     ):
         if platform not in PLATFORM_TO_REGION:
             raise ValueError(f"unknown platform {platform!r}")
         self.platform = platform
         self.region = PLATFORM_TO_REGION[platform]
-        self.session = session or requests.Session()
-        self.session.headers["X-Riot-Token"] = api_key
+        self._api_key = api_key
+        self._shared_session = session
+        if session is not None:
+            session.headers["X-Riot-Token"] = api_key
+        self._local = threading.local()
+        self._in_flight = threading.BoundedSemaphore(max_in_flight)
+        self._header_lock = threading.Lock()
         self.limiter = limiter or RateLimiter(sleep=sleep)
         self.max_retries = max_retries
         self.sleep = sleep
         self.timeout = timeout
         self._limits_from_header: str | None = None
+
+    @property
+    def session(self) -> requests.Session:
+        if self._shared_session is not None:
+            return self._shared_session
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers["X-Riot-Token"] = self._api_key
+            self._local.session = session
+        return session
 
     # -- low level -----------------------------------------------------------
     def _get(self, host: str, path: str, params: dict | None = None):
@@ -122,7 +156,8 @@ class RiotClient:
         for attempt in range(self.max_retries + 1):
             self.limiter.acquire()
             try:
-                resp = self.session.get(url, params=params, timeout=self.timeout)
+                with self._in_flight:
+                    resp = self.session.get(url, params=params, timeout=self.timeout)
             except requests.RequestException as exc:
                 if attempt == self.max_retries:
                     raise
@@ -137,9 +172,9 @@ class RiotClient:
                 return resp.json()
             if resp.status_code == 429:
                 retry_after = float(resp.headers.get("Retry-After", 2 ** attempt))
-                log.warning("429 from %s (%s limit); sleeping %ss",
+                log.warning("429 from %s (%s limit); pausing all requests for %ss",
                             path, resp.headers.get("X-Rate-Limit-Type", "?"), retry_after)
-                self.sleep(retry_after)
+                self.limiter.pause(retry_after)
                 continue
             if resp.status_code >= 500 and attempt < self.max_retries:
                 backoff = 2 ** attempt
@@ -151,10 +186,14 @@ class RiotClient:
 
     def _maybe_update_limits(self, resp: requests.Response) -> None:
         header = resp.headers.get("X-App-Rate-Limit")
-        if header and header != self._limits_from_header:
+        if not header:
+            return
+        with self._header_lock:
+            if header == self._limits_from_header:
+                return
             self._limits_from_header = header
             self.limiter.set_limits(parse_rate_limit_header(header))
-            log.info("using app rate limits from Riot: %s", header)
+        log.info("using app rate limits from Riot: %s", header)
 
     # -- endpoints -----------------------------------------------------------
     def ladder(self, tier: str, queue: str = "RANKED_TFT") -> list[dict]:

@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 
 from tftpp.riot_client import RateLimiter, RiotAPIError, RiotClient, parse_rate_limit_header
@@ -100,3 +103,84 @@ def test_picks_up_limits_from_header():
     client, _, _ = make_client([FakeResponse(200, [], headers={"X-App-Rate-Limit": "500:10,30000:600"})])
     client.match_ids("p")
     assert set(client.limiter._windows) == {(500, 10.0), (30000, 600.0)}
+
+
+def test_pause_blocks_next_acquire():
+    fc = FakeClock()
+    lim = RateLimiter([(100, 1.0)], clock=fc.clock, sleep=fc.sleep)
+    lim.pause(5)
+    lim.acquire()
+    assert fc.now >= 5
+
+
+def test_limiter_never_exceeds_limit_across_threads():
+    limit, span = 5, 0.2
+    stamps = []
+    stamps_lock = threading.Lock()
+
+    def recording_clock():
+        return time.monotonic()
+
+    lim = RateLimiter([(limit, span)], clock=recording_clock)
+    original = lim._wait_time_locked
+
+    def wait_and_record():
+        wait = original()
+        if wait <= 0:
+            with stamps_lock:
+                stamps.append(recording_clock())
+        return wait
+
+    lim._wait_time_locked = wait_and_record
+
+    threads = [threading.Thread(target=lim.acquire) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    stamps.sort()
+    assert len(stamps) == 20
+    for earlier, later in zip(stamps, stamps[limit:]):
+        assert later - earlier >= span - 0.01
+
+
+class SlowSession:
+    def __init__(self, delay):
+        self.delay = delay
+        self.headers = {}
+        self.active = 0
+        self.max_active = 0
+        self.lock = threading.Lock()
+
+    def get(self, url, params=None, timeout=None):
+        with self.lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        time.sleep(self.delay)
+        with self.lock:
+            self.active -= 1
+        return FakeResponse(200, [])
+
+
+def test_semaphore_caps_requests_in_flight():
+    session = SlowSession(delay=0.05)
+    client = RiotClient("RGAPI-test", session=session, max_in_flight=3,
+                        limiter=RateLimiter([(1000, 1.0)]))
+    threads = [threading.Thread(target=client.match_ids, args=("p",)) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert session.max_active == 3
+
+
+def test_each_thread_gets_its_own_session():
+    client = RiotClient("RGAPI-test")
+    sessions = []
+    t = threading.Thread(target=lambda: sessions.append(client.session))
+    t.start()
+    t.join()
+    assert client.session is client.session
+    assert sessions[0] is not client.session
+    assert sessions[0].headers["X-Riot-Token"] == "RGAPI-test"

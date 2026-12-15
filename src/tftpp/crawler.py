@@ -1,0 +1,106 @@
+"""Collect ranked TFT matches into a local Store.
+
+Strategy: seed the player queue from the apex ladders, then for each player
+pull their recent match IDs and download any match we haven't seen. Players
+from those lobbies are optionally added to the queue ("snowballing"), which
+widens coverage beyond the top few hundred players.
+
+Everything is written to SQLite as it goes, so the crawler can be stopped
+(or crash, or hit an expired dev key) and resumed without losing work.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+
+from .riot_client import RiotAPIError, RiotClient
+from .storage import Store
+
+log = logging.getLogger(__name__)
+
+RANKED_TFT_QUEUE_ID = 1100
+
+
+def seed_from_ladder(client: RiotClient, store: Store, tiers: list[str]) -> int:
+    added = 0
+    for tier in tiers:
+        entries = client.ladder(tier)
+        puuids = [e["puuid"] for e in entries if e.get("puuid")]
+        if len(puuids) < len(entries):
+            # Older API responses only had summonerId; we don't resolve those.
+            log.warning("%d %s entries had no puuid; skipped", len(entries) - len(puuids), tier)
+        store.add_players(puuids, source=f"ladder:{tier}")
+        added += len(puuids)
+        log.info("seeded %d players from %s", len(puuids), tier)
+    return added
+
+
+def crawl(
+    client: RiotClient,
+    store: Store,
+    max_matches: int,
+    matches_per_player: int = 20,
+    snowball: bool = False,
+    set_number: int | None = None,
+    start_time: int | None = None,
+) -> int:
+    """Download matches until ``max_matches`` are stored. Returns # new matches."""
+    new = 0
+    while store.match_count() < max_matches:
+        batch = store.next_uncrawled(limit=50)
+        if not batch:
+            log.info("no players left to crawl")
+            break
+        for puuid in batch:
+            try:
+                ids = client.match_ids(puuid, count=matches_per_player, start_time=start_time)
+            except RiotAPIError as exc:
+                log.warning("skipping player: %s", exc)
+                store.mark_crawled(puuid, int(time.time()))
+                continue
+
+            finished_player = True
+            for match_id in ids:
+                if store.match_count() >= max_matches:
+                    # Stop mid-player, but leave them uncrawled so a resumed
+                    # run picks up the matches we didn't get to.
+                    finished_player = False
+                    break
+                if store.has_match(match_id):
+                    continue
+                try:
+                    match = client.match(match_id)
+                except RiotAPIError as exc:
+                    if exc.status == 404:
+                        store.skip_match(match_id, "404")
+                        continue
+                    raise
+
+                reason = _reject_reason(match, set_number)
+                if reason:
+                    store.skip_match(match_id, reason)
+                    continue
+                store.add_match(match)
+                new += 1
+                if snowball:
+                    store.add_players(match["metadata"]["participants"], source="lobby")
+
+            if finished_player:
+                store.mark_crawled(puuid, int(time.time()))
+            log.info("matches stored: %d / %d", store.match_count(), max_matches)
+            if store.match_count() >= max_matches:
+                break
+    return new
+
+
+def _reject_reason(match: dict, set_number: int | None) -> str | None:
+    info = match.get("info", {})
+    queue = info.get("queue_id", info.get("queueId"))
+    if queue != RANKED_TFT_QUEUE_ID:
+        return f"queue {queue}"
+    if set_number is not None and info.get("tft_set_number") != set_number:
+        return f"set {info.get('tft_set_number')}"
+    if len(info.get("participants", [])) != 8:
+        return "not 8 players"
+    return None

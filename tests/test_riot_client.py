@@ -184,3 +184,36 @@ def test_each_thread_gets_its_own_session():
     assert client.session is client.session
     assert sessions[0] is not client.session
     assert sessions[0].headers["X-Riot-Token"] == "RGAPI-test"
+
+
+def test_stats_count_requests_and_rate_limits():
+    client, _, _ = make_client([
+        FakeResponse(429, headers={"Retry-After": "1"}),
+        FakeResponse(503),
+        FakeResponse(200, []),
+    ])
+    client.match_ids("p")
+    stats = client.stats
+    assert stats.requests == 3
+    assert stats.rate_limited == 1
+    assert stats.server_errors == 1
+    assert stats.network_errors == 0
+
+
+def test_stats_are_counted_correctly_across_threads():
+    session = SlowSession(delay=0.01)
+    client = RiotClient("RGAPI-test", session=session, limiter=RateLimiter([(1000, 1.0)]))
+    threads = [threading.Thread(target=client.match_ids, args=("p",)) for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert client.stats.requests == 16
+
+
+def test_stats_snapshot_is_a_copy():
+    client, _, _ = make_client([FakeResponse(200, [])])
+    before = client.stats
+    client.match_ids("p")
+    assert before.requests == 0
+    assert client.stats.requests == 1

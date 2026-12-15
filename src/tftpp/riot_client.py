@@ -17,6 +17,7 @@ import logging
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import requests
@@ -32,6 +33,14 @@ PLATFORM_TO_REGION = {
 }
 
 DEV_KEY_LIMITS = [(20, 1.0), (100, 120.0)]
+
+
+@dataclass
+class RequestStats:
+    requests: int = 0
+    rate_limited: int = 0
+    server_errors: int = 0
+    network_errors: int = 0
 
 
 class RiotAPIError(Exception):
@@ -138,6 +147,17 @@ class RiotClient:
         self.sleep = sleep
         self.timeout = timeout
         self._limits_from_header: str | None = None
+        self._stats = RequestStats()
+        self._stats_lock = threading.Lock()
+
+    @property
+    def stats(self) -> RequestStats:
+        with self._stats_lock:
+            return replace(self._stats)
+
+    def _count(self, field: str) -> None:
+        with self._stats_lock:
+            setattr(self._stats, field, getattr(self._stats, field) + 1)
 
     @property
     def session(self) -> requests.Session:
@@ -159,6 +179,7 @@ class RiotClient:
                 with self._in_flight:
                     resp = self.session.get(url, params=params, timeout=self.timeout)
             except requests.RequestException as exc:
+                self._count("network_errors")
                 if attempt == self.max_retries:
                     raise
                 backoff = 2 ** attempt
@@ -166,16 +187,20 @@ class RiotClient:
                 self.sleep(backoff)
                 continue
 
+            self._count("requests")
             self._maybe_update_limits(resp)
 
             if resp.status_code == 200:
                 return resp.json()
             if resp.status_code == 429:
+                self._count("rate_limited")
                 retry_after = float(resp.headers.get("Retry-After", 2 ** attempt))
                 log.warning("429 from %s (%s limit); pausing all requests for %ss",
                             path, resp.headers.get("X-Rate-Limit-Type", "?"), retry_after)
                 self.limiter.pause(retry_after)
                 continue
+            if resp.status_code >= 500:
+                self._count("server_errors")
             if resp.status_code >= 500 and attempt < self.max_retries:
                 backoff = 2 ** attempt
                 log.warning("%s from %s; retrying in %ss", resp.status_code, path, backoff)

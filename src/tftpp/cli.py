@@ -4,9 +4,10 @@ import argparse
 import logging
 import os
 import sys
+import time
 
 from .crawler import crawl, seed_from_ladder
-from .riot_client import PLATFORM_TO_REGION, RiotClient
+from .riot_client import PLATFORM_TO_REGION, RequestStats, RiotClient
 from .storage import Store
 from .train import build_dataset, format_results, run_experiment, save_results
 
@@ -21,6 +22,16 @@ def _load_dotenv(path: str = ".env") -> None:
             os.environ.setdefault(key.strip(), value.strip().strip('"'))
 
 
+def format_crawl_summary(new: int, total: int, elapsed: float, stats: RequestStats) -> str:
+    seconds = max(elapsed, 1e-9)
+    return (
+        f"downloaded {new} new matches ({total} total) in {elapsed:.1f}s\n"
+        f"{new / seconds:.2f} matches/s, {stats.requests} requests ({stats.requests / seconds:.2f}/s)\n"
+        f"{stats.rate_limited} rate-limited, {stats.server_errors} server errors, "
+        f"{stats.network_errors} network errors"
+    )
+
+
 def cmd_crawl(args) -> int:
     key = os.environ.get("RIOT_API_KEY")
     if not key:
@@ -29,12 +40,14 @@ def cmd_crawl(args) -> int:
     client = RiotClient(key, platform=args.platform)
     store = Store(args.db)
     try:
+        started = time.monotonic()
         if not store.next_uncrawled(limit=1):
             seed_from_ladder(client, store, args.tiers)
         new = crawl(client, store, max_matches=args.max_matches,
                     matches_per_player=args.matches_per_player,
                     snowball=args.snowball, set_number=args.set, workers=args.workers)
-        print(f"downloaded {new} new matches; {store.match_count()} total in {args.db}")
+        elapsed = time.monotonic() - started
+        print(format_crawl_summary(new, store.match_count(), elapsed, client.stats))
     finally:
         store.close()
     return 0

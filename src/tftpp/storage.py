@@ -70,8 +70,12 @@ class Store:
         self.conn.execute("INSERT OR IGNORE INTO skipped_matches VALUES (?, ?)", (match_id, reason))
         self.conn.commit()
 
-    def match_count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
+    def match_count(self, set_number: int | None = None) -> int:
+        if set_number is None:
+            return self.conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM matches WHERE set_number = ?", (set_number,)
+        ).fetchone()[0]
 
     def iter_matches(self, set_number: int | None = None) -> Iterator[dict]:
         sql = "SELECT raw_json FROM matches"

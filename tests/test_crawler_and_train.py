@@ -103,3 +103,17 @@ def test_parallel_crawl_uses_workers_and_stops_exactly_at_limit(tmp_path):
     crawl(client, store, max_matches=100, workers=4)
     assert store.match_count() == 24
     store.close()
+
+
+def test_set_filter_keeps_other_set_matches_for_later(tmp_path):
+    client = FakeClient()
+    client.matches["NA1_3"] = make_match("NA1_3", set_number=15, seed=3)
+    store = Store(tmp_path / "m.sqlite")
+    seed_from_ladder(client, store, ["challenger"])
+
+    new = crawl(client, store, max_matches=100, set_number=16)
+    assert new == 5
+    assert store.match_count(16) == 5
+    assert store.match_count() == 6
+    assert client.match_calls.count("NA1_3") == 1
+    store.close()

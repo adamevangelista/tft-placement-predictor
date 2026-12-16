@@ -50,7 +50,7 @@ def crawl(
     """Download matches until ``max_matches`` are stored. Returns # new matches."""
     new = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        while store.match_count() < max_matches:
+        while store.match_count(set_number) < max_matches:
             batch = store.next_uncrawled(limit=50)
             if not batch:
                 log.info("no players left to crawl")
@@ -76,7 +76,7 @@ def crawl(
             for puuid, ids in histories.items():
                 if ids is not None and all(store.has_match(m) for m in ids):
                     store.mark_crawled(puuid, int(time.time()))
-            log.info("matches stored: %d / %d", store.match_count(), max_matches)
+            log.info("matches stored: %d / %d", store.match_count(set_number), max_matches)
     return new
 
 
@@ -97,7 +97,8 @@ def _fetch_and_store(pool: ThreadPoolExecutor, client: RiotClient, store: Store,
     new = 0
 
     def top_up() -> None:
-        while len(in_flight) < workers and store.match_count() + len(in_flight) < max_matches:
+        while (len(in_flight) < workers
+               and store.match_count(set_number) + len(in_flight) < max_matches):
             match_id = next(remaining, None)
             if match_id is None:
                 return
@@ -117,12 +118,13 @@ def _fetch_and_store(pool: ThreadPoolExecutor, client: RiotClient, store: Store,
                     store.skip_match(match_id, "404")
                     continue
 
-                reason = _reject_reason(match, set_number)
+                reason = _reject_reason(match)
                 if reason:
                     store.skip_match(match_id, reason)
                     continue
                 store.add_match(match)
-                new += 1
+                if set_number is None or match["info"].get("tft_set_number") == set_number:
+                    new += 1
                 if snowball:
                     store.add_players(match["metadata"]["participants"], source="lobby")
             top_up()
@@ -132,13 +134,11 @@ def _fetch_and_store(pool: ThreadPoolExecutor, client: RiotClient, store: Store,
     return new
 
 
-def _reject_reason(match: dict, set_number: int | None) -> str | None:
+def _reject_reason(match: dict) -> str | None:
     info = match.get("info", {})
     queue = info.get("queue_id", info.get("queueId"))
     if queue != RANKED_TFT_QUEUE_ID:
         return f"queue {queue}"
-    if set_number is not None and info.get("tft_set_number") != set_number:
-        return f"set {info.get('tft_set_number')}"
     if len(info.get("participants", [])) != 8:
         return "not 8 players"
     return None

@@ -47,7 +47,7 @@ def cmd_crawl(args) -> int:
                     matches_per_player=args.matches_per_player,
                     snowball=args.snowball, set_number=args.set, workers=args.workers)
         elapsed = time.monotonic() - started
-        print(format_crawl_summary(new, store.match_count(), elapsed, client.stats))
+        print(format_crawl_summary(new, store.match_count(args.set), elapsed, client.stats))
     finally:
         store.close()
     return 0
@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--max-matches", type=int, default=2000)
     c.add_argument("--matches-per-player", type=int, default=20)
     c.add_argument("--snowball", action="store_true", help="also crawl players met in lobbies")
-    c.add_argument("--set", type=int, help="only keep matches from this TFT set number")
+    c.add_argument("--set", type=int, help="only count matches from this TFT set number")
     c.add_argument("--workers", type=int, default=8, help="parallel request threads")
     c.set_defaults(func=cmd_crawl)
 

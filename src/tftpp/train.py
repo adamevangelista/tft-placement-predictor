@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable
 
 import numpy as np
@@ -18,6 +19,10 @@ from .features import DEFAULT_FAMILIES, board_features
 from .parse import parse_match
 
 log = logging.getLogger(__name__)
+
+
+class NotEnoughDataError(ValueError):
+    pass
 
 
 @dataclass
@@ -35,7 +40,7 @@ def build_dataset(matches: Iterable[dict], families: tuple[str, ...] = DEFAULT_F
                               "game_datetime": b.game_datetime, "placement": b.placement})
             feat_rows.append(board_features(b, families))
     if not meta_rows:
-        raise ValueError("no matches to build a dataset from; run `tftpp crawl` first")
+        raise NotEnoughDataError("no matches in the database yet")
 
     vec = DictVectorizer(sparse=False)
     X = pd.DataFrame(vec.fit_transform(feat_rows), columns=vec.get_feature_names_out())
@@ -59,7 +64,7 @@ def make_model(seed: int = 0) -> HistGradientBoostingRegressor:
 def run_experiment(ds: Dataset, seed: int = 0) -> dict:
     train, test, split_desc = temporal_split(ds.meta)
     if test.sum() == 0 or train.sum() == 0:
-        raise ValueError("split produced an empty train or test set; collect more matches")
+        raise NotEnoughDataError("not enough matches to make both a train and a test set")
     log.info(split_desc)
 
     results: dict = {"split": split_desc, "n_features": ds.X.shape[1], "models": {}}
@@ -90,5 +95,6 @@ def format_results(results: dict) -> str:
 
 
 def save_results(results: dict, path: str) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
         json.dump(results, f, indent=2)

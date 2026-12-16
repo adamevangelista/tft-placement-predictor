@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pandas as pd
 
@@ -43,3 +45,11 @@ def test_reversed_prediction_scores_terribly():
     assert m["lobby_spearman"] == -1
     assert m["top4_accuracy"] == 0
     assert m["winner_accuracy"] == 0
+
+
+def test_constant_predictions_give_nan_spearman_without_warnings():
+    meta = _meta({"a": "15.24"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        m = lobby_metrics(meta, np.full(len(meta), 4.0))
+    assert np.isnan(m["lobby_spearman"])

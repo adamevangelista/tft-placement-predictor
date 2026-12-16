@@ -49,7 +49,7 @@ def lobby_metrics(meta: pd.DataFrame, predicted: np.ndarray) -> dict[str, float]
 
     spearmans = []
     for _, g in df.groupby("match_id"):
-        if g["placement"].nunique() > 1:
+        if g["placement"].nunique() > 1 and g["pred"].nunique() > 1:
             spearmans.append(spearmanr(g["pred"], g["placement"]).statistic)
 
     return {

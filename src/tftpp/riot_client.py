@@ -119,6 +119,13 @@ def parse_rate_limit_header(value: str) -> list[tuple[int, float]]:
     return limits
 
 
+def _retry_after_seconds(resp: requests.Response, default: float) -> float:
+    try:
+        return max(0.0, float(resp.headers["Retry-After"]))
+    except (KeyError, TypeError, ValueError):
+        return float(default)
+
+
 class RiotClient:
     def __init__(
         self,
@@ -174,9 +181,9 @@ class RiotClient:
     def _get(self, host: str, path: str, params: dict | None = None):
         url = f"https://{host}.api.riotgames.com{path}"
         for attempt in range(self.max_retries + 1):
-            self.limiter.acquire()
             try:
                 with self._in_flight:
+                    self.limiter.acquire()
                     resp = self.session.get(url, params=params, timeout=self.timeout)
             except requests.RequestException as exc:
                 self._count("network_errors")
@@ -194,7 +201,7 @@ class RiotClient:
                 return resp.json()
             if resp.status_code == 429:
                 self._count("rate_limited")
-                retry_after = float(resp.headers.get("Retry-After", 2 ** attempt))
+                retry_after = _retry_after_seconds(resp, default=2 ** attempt)
                 log.warning("429 from %s (%s limit); pausing all requests for %ss",
                             path, resp.headers.get("X-Rate-Limit-Type", "?"), retry_after)
                 self.limiter.pause(retry_after)

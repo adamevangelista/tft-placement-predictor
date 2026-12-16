@@ -217,3 +217,26 @@ def test_stats_snapshot_is_a_copy():
     client.match_ids("p")
     assert before.requests == 0
     assert client.stats.requests == 1
+
+
+def test_rate_limit_slot_is_taken_while_holding_connection_slot():
+    held_during_acquire = []
+
+    class CheckingLimiter(RateLimiter):
+        def acquire(self):
+            held_during_acquire.append(client._in_flight._value < 2)
+            super().acquire()
+
+    client = RiotClient("RGAPI-test", session=FakeSession([FakeResponse(200, [])]),
+                        limiter=CheckingLimiter([(100, 1.0)]), max_in_flight=2)
+    client.match_ids("p")
+    assert held_during_acquire == [True]
+
+
+def test_non_numeric_retry_after_falls_back_to_backoff():
+    client, _, fc = make_client([
+        FakeResponse(429, headers={"Retry-After": "Wed, 16 Dec 2026 12:00:00 GMT"}),
+        FakeResponse(200, []),
+    ])
+    assert client.match_ids("p") == []
+    assert fc.now >= 1
